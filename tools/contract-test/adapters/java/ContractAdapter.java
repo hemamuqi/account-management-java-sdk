@@ -14,6 +14,9 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -54,6 +57,25 @@ public final class ContractAdapter {
     private static ObjectNode invokeCase(Object sdk, JsonNode testCase) throws Exception {
         ObjectNode result = JSON.createObjectNode();
         try {
+            if (testCase.get("id").asText().startsWith("graphql:")) {
+                Field graphQL = sdk.getClass().getField("graphQL");
+                Object client = graphQL.get(sdk);
+                if (testCase.path("invocation").asText().equals("typed")) {
+                    result.set("response", invokeTypedGraphql(client, testCase));
+                    return result;
+                }
+                Method method = java.util.Arrays.stream(client.getClass().getMethods())
+                    .filter(candidate -> candidate.getName().equals("executeRawUnsafe")
+                        && candidate.getParameterCount() == 4).findFirst()
+                    .orElseThrow(() -> new IllegalArgumentException("GraphQL facade has no executeRawUnsafe method"));
+                Object options = method.getParameterTypes()[3].getConstructor().newInstance();
+                options.getClass().getMethod("addHeader", String.class, String.class)
+                    .invoke(options, "X-Contract-Case-Id", testCase.get("id").asText());
+                JsonNode body = testCase.get("body");
+                Object variables = JSON.convertValue(body.get("variables"), Map.class);
+                result.set("response", (JsonNode) method.invoke(client, body.get("query").asText(), variables, null, options));
+                return result;
+            }
             String surface = testCase.get("id").asText().split(":", 2)[0];
             String operationId = testCase.get("operationId").asText();
             Target target = findTarget(sdk, surface, operationId + "Async");
@@ -76,6 +98,126 @@ public final class ContractAdapter {
             }
         }
         return result;
+    }
+
+    private static JsonNode invokeTypedGraphql(Object client, JsonNode testCase) throws Exception {
+        String operation = testCase.get("operationId").asText();
+        Method method = findMethod(client.getClass(), Character.toLowerCase(operation.charAt(0))
+            + operation.substring(1) + "Future");
+        if (method == null) throw new IllegalArgumentException("Generated GraphQL method missing: " + operation);
+        JsonNode names = testCase.get("variableNames");
+        if (method.getParameterCount() != names.size() + 1) {
+            throw new IllegalArgumentException("GraphQL variable count mismatch: " + method);
+        }
+        Object[] arguments = new Object[method.getParameterCount()];
+        for (int index = 0; index < names.size(); index++) {
+            String name = names.get(index).asText();
+            JsonNode variable = testCase.get("body").get("variables").get(name);
+            arguments[index] = variable == null ? null : graphqlInput(variable, method.getGenericParameterTypes()[index]);
+        }
+        arguments[arguments.length - 1] = null;
+        Object response = ((CompletableFuture<?>) method.invoke(client, arguments)).join();
+        return graphqlOutput(response, testCase.get("response").get("data").get(testCase.get("rootField").asText()));
+    }
+
+    private static Object graphqlInput(JsonNode value, Type type) throws Exception {
+        if (value == null || value.isNull()) return null;
+        Class<?> target = type instanceof Class<?> clazz ? clazz : (Class<?>) ((ParameterizedType) type).getRawType();
+        if (target.getName().equals("com.apollographql.apollo.api.Optional")) {
+            Type wrapped = ((ParameterizedType) type).getActualTypeArguments()[0];
+            Object item = graphqlInput(value, wrapped);
+            return target.getMethod("present", Object.class).invoke(null, item);
+        }
+        if (target == String.class) return value.asText();
+        if (target == Object.class) return JSON.convertValue(value, Object.class);
+        if (target == int.class || target == Integer.class) return value.asInt();
+        if (target == double.class || target == Double.class) return value.asDouble();
+        if (target == boolean.class || target == Boolean.class) return value.asBoolean();
+        if (target.isEnum()) {
+            for (Object constant : target.getEnumConstants()) {
+                if (constant.toString().equals(value.asText()) || ((Enum<?>) constant).name().equals(value.asText())) {
+                    return constant;
+                }
+            }
+            throw new IllegalArgumentException("Unknown GraphQL enum " + target + ": " + value);
+        }
+        if (List.class.isAssignableFrom(target)) {
+            Type element = ((ParameterizedType) type).getActualTypeArguments()[0];
+            List<Object> items = new ArrayList<>();
+            for (JsonNode child : value) items.add(graphqlInput(child, element));
+            return items;
+        }
+        if (!value.isObject()) throw new IllegalArgumentException("GraphQL input type mismatch: " + target);
+        List<Field> fields = java.util.Arrays.stream(target.getDeclaredFields())
+            .filter(field -> !Modifier.isStatic(field.getModifiers()) && !field.isSynthetic()).toList();
+        var constructor = java.util.Arrays.stream(target.getConstructors())
+            .filter(candidate -> candidate.getParameterCount() == fields.size()).findFirst()
+            .orElseThrow(() -> new IllegalArgumentException("GraphQL input constructor missing: " + target));
+        Object[] arguments = new Object[fields.size()];
+        for (int index = 0; index < fields.size(); index++) {
+            Field field = fields.get(index);
+            JsonNode child = value.get(field.getName());
+            if (child == null && field.getType().getName().equals("com.apollographql.apollo.api.Optional")) {
+                arguments[index] = field.getType().getMethod("absent").invoke(null);
+            } else if (child == null) {
+                throw new IllegalArgumentException("GraphQL input field missing: " + target + "." + field.getName());
+            } else {
+                arguments[index] = graphqlInput(child, field.getGenericType());
+            }
+        }
+        return constructor.newInstance(arguments);
+    }
+
+    private static JsonNode graphqlOutput(Object value, JsonNode expected) throws Exception {
+        if (value == null) return JSON.nullNode();
+        if (expected.isNull()) return JSON.valueToTree(value);
+        if (expected.isArray()) {
+            ArrayNode items = JSON.createArrayNode();
+            for (Object item : (List<?>) value) items.add(graphqlOutput(item, expected.get(0)));
+            return items;
+        }
+        if (!expected.isObject()) return JSON.valueToTree(value);
+        ObjectNode result = JSON.createObjectNode();
+        for (var entry = expected.fields(); entry.hasNext();) {
+            var field = entry.next();
+            String name = field.getKey();
+            Method getter;
+            try {
+                getter = value.getClass().getMethod("get" + Character.toUpperCase(name.charAt(0)) + name.substring(1));
+            } catch (NoSuchMethodException missing) {
+                String typename = expected.path("__typename").asText();
+                Method fragment;
+                if (!typename.isEmpty()) {
+                    try {
+                        fragment = value.getClass().getMethod("getOn" + typename);
+                    } catch (NoSuchMethodException absent) {
+                        fragment = findFragment(value, name);
+                    }
+                } else {
+                    fragment = findFragment(value, name);
+                }
+                Object selected = fragment.invoke(value);
+                Method selectedGetter = selected.getClass().getMethod("get"
+                    + Character.toUpperCase(name.charAt(0)) + name.substring(1));
+                result.set(name, graphqlOutput(selectedGetter.invoke(selected), field.getValue()));
+                continue;
+            }
+            result.set(name, graphqlOutput(getter.invoke(value), field.getValue()));
+        }
+        return result;
+    }
+
+    private static Method findFragment(Object value, String field) throws NoSuchMethodException {
+        String getter = "get" + Character.toUpperCase(field.charAt(0)) + field.substring(1);
+        List<Method> matches = java.util.Arrays.stream(value.getClass().getMethods())
+            .filter(method -> method.getParameterCount() == 0 && method.getName().startsWith("get")
+                && method.getReturnType().getName().startsWith(value.getClass().getPackageName()))
+            .filter(method -> java.util.Arrays.stream(method.getReturnType().getMethods())
+                .anyMatch(candidate -> candidate.getName().equals(getter) && candidate.getParameterCount() == 0))
+            .toList();
+        if (matches.size() != 1) throw new NoSuchMethodException(value.getClass().getName() + "." + getter
+            + " via fragment (found " + matches.size() + ")");
+        return matches.get(0);
     }
 
     private static Method findMethod(Class<?> type, String name) {

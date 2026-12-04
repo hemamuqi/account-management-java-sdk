@@ -9,6 +9,8 @@ const sampler = require('openapi-sampler');
 const Ajv2020 = require('ajv/dist/2020').default;
 const AjvDraft4 = require('ajv-draft-04');
 const addFormats = require('ajv-formats');
+const { parse, print, visit } = require('graphql');
+const { makeGraphqlCases } = require('./graphql.cjs');
 
 const methods = new Set(['get', 'post', 'put', 'patch', 'delete']);
 
@@ -156,6 +158,21 @@ function assertSubset(expected, actual, label) {
 
 function verifyRequest(testCase, request) {
   if (request.method !== testCase.method) throw new Error(`HTTP method: ${request.method} != ${testCase.method}`);
+  if (testCase.id?.startsWith('graphql:')) {
+    if (new URL(request.path, 'http://127.0.0.1').pathname !== testCase.path) {
+      throw new Error(`path: ${request.path} != ${testCase.path}`);
+    }
+    if (request.headers.authorization !== 'Bearer contract-token') throw new Error('Bearer authorization missing');
+    const withoutTypenames = query => print(visit(parse(query), {
+      Field(node) { return node.name.value === '__typename' ? null : undefined; },
+    }));
+    if (typeof request.body?.query !== 'string' ||
+        withoutTypenames(request.body.query) !== withoutTypenames(testCase.body.query)) {
+      throw new Error('GraphQL query mismatch');
+    }
+    assertSubset(testCase.body.variables, request.body.variables || {}, 'GraphQL variables');
+    return;
+  }
   let expectedPath = testCase.path;
   for (const parameter of testCase.parameters) {
     if (parameter.in === 'path') {
@@ -203,6 +220,9 @@ function caseLog(testCase, request, result, errorMessage) {
     .replace(/[\r\n]/g, ' ');
   return [
     `::group::${label}`,
+    ...(testCase.invocation ? [`SDK function: ${testCase.invocation === 'typed'
+      ? `${testCase.operationId[0].toLowerCase()}${testCase.operationId.slice(1)}Async (typed, via Future bridge)`
+      : 'executeRawUnsafe (raw)'}`] : []),
     ...(errorMessage ? [`Reason: ${errorMessage}`] : []),
     `Mock request: ${JSON.stringify(fixture, null, 2)}`,
     `Mock response: ${JSON.stringify(mock, null, 2)}`,
@@ -246,9 +266,12 @@ function parseMultipart(bytes, headers, part) {
   });
 }
 
-async function run(specs, adapter, includeErrors = false, skipBodylessContentLanguage = false) {
-  const cases = specs.flatMap(spec => makeCases(spec, includeErrors, skipBodylessContentLanguage));
-  if (!cases.length) throw new Error('No OpenAPI operations found');
+async function run(specs, adapter, includeErrors = false, skipBodylessContentLanguage = false,
+  graphqlOperations = null, graphqlSchema = null) {
+  const restCases = specs.flatMap(spec => makeCases(spec, includeErrors, skipBodylessContentLanguage));
+  const graphqlCases = graphqlOperations ? await makeGraphqlCases(graphqlOperations, graphqlSchema) : [];
+  const cases = [...restCases, ...graphqlCases];
+  if (!cases.length) throw new Error('No contract operations found');
   const byId = new Map(cases.map(testCase => [testCase.id, testCase]));
   const received = new Map();
   const unexpected = [];
@@ -269,7 +292,8 @@ async function run(specs, adapter, includeErrors = false, skipBodylessContentLan
       } else if (raw) {
         try { body = JSON.parse(raw); } catch { body = raw; }
       }
-      const id = request.headers['x-contract-case-id'];
+      const id = request.headers['x-contract-case-id'] ||
+        (request.url === '/graphql' && body?.operationName ? `graphql:${body.operationName}:typed` : undefined);
       const testCase = byId.get(id);
       if (!testCase || received.has(id)) {
         unexpected.push(`${request.method} ${request.url} (${id})`);
@@ -277,7 +301,7 @@ async function run(specs, adapter, includeErrors = false, skipBodylessContentLan
         return;
       }
       received.set(id, { method: request.method, path: request.url, headers: request.headers, body });
-      const data = testCase.response === null ? '' : JSON.stringify(testCase.response);
+      const data = testCase.response === null ? '' : JSON.stringify(testCase.mockResponse ?? testCase.response);
       response.writeHead(testCase.status, {
         ...(data ? { 'Content-Type': 'application/json' } : {}),
         ...testCase.responseHeaders, 'Content-Length': Buffer.byteLength(data),
@@ -298,9 +322,11 @@ async function run(specs, adapter, includeErrors = false, skipBodylessContentLan
     });
     const decoded = fs.existsSync(results) ? JSON.parse(fs.readFileSync(results, 'utf8')) : [];
     const failures = [];
-    const failedCases = [];
+    const failedBySection = { REST: [], GraphQL: [] };
     if (completed.code !== 0) failures.push(`Adapter exit ${completed.code}: ${completed.stderr}`);
     for (const [index, testCase] of cases.entries()) {
+      if (index === 0 && restCases.length) console.log('\n========== REST cases ==========');
+      if (index === restCases.length && graphqlCases.length) console.log('\n========== GraphQL cases ==========');
       const request = received.get(testCase.id) || null;
       const result = decoded[index] ?? null;
       let reason = null;
@@ -314,12 +340,14 @@ async function run(specs, adapter, includeErrors = false, skipBodylessContentLan
         }
         if (testCase.response !== null) {
           const transportError = testCase.status >= 400 && Object.hasOwn(result, 'transportResponse');
-          assertSubset(testCase.response, transportError ? result.transportResponse : result.response,
+          assertSubset(testCase.invocation === 'typed' ? testCase.response.data[testCase.rootField]
+            : testCase.id.startsWith('graphql:') ? testCase.response.data : testCase.response,
+            transportError ? result.transportResponse : result.response,
             transportError ? 'HTTP error response' : 'decoded response');
         }
       } catch (error) {
         reason = error.message;
-        failedCases.push(caseLog(testCase, request, result, reason));
+        failedBySection[testCase.invocation ? 'GraphQL' : 'REST'].push(caseLog(testCase, request, result, reason));
       }
       console.log(caseLog(testCase, request, result, reason));
     }
@@ -327,17 +355,30 @@ async function run(specs, adapter, includeErrors = false, skipBodylessContentLan
       failures.push(`Coverage: ${received.size} requests, ${decoded.length} results / ${cases.length} operations`);
     }
     failures.push(...unexpected.map(value => `Unexpected request: ${value}`));
-    const errorCount = cases.filter(testCase => testCase.status >= 400).length;
-    const unspecified = cases.filter(testCase => testCase.responseUnspecified).length;
-    console.log('Summary');
-    console.log('='.repeat(72));
-    console.log(`Contract: ${cases.length} cases (${cases.length - failedCases.length} passed, `
-      + `${failedCases.length} failed); ${cases.length - errorCount} success fixtures, `
-      + `${errorCount} error fixtures; ${unspecified} unspecified response bodies; other issues: ${failures.length}`);
-    console.log('='.repeat(72));
-    if (failedCases.length) console.log(`Failed cases (${failedCases.length}):\n${failedCases.join('\n\n')}`);
+    console.log('\n========== Summary ==========');
+    for (const [section, sectionCases] of [['REST', restCases], ['GraphQL', graphqlCases]]) {
+      if (!sectionCases.length) continue;
+      const failed = failedBySection[section].length;
+      const errorCount = sectionCases.filter(testCase => testCase.status >= 400).length;
+      const unspecified = sectionCases.filter(testCase => testCase.responseUnspecified).length;
+      console.log(`${section}: ${sectionCases.length} cases (${sectionCases.length - failed} passed, ${failed} failed); `
+        + `${sectionCases.length - errorCount} success fixtures, ${errorCount} error fixtures; `
+        + `${unspecified} unspecified response bodies`);
+      if (section === 'GraphQL') {
+        for (const invocation of ['typed', 'raw']) {
+          const subset = sectionCases.filter(testCase => testCase.invocation === invocation);
+          const rejected = subset.filter(testCase => failedBySection.GraphQL.some(log =>
+            log.startsWith(`::group::FAIL ${testCase.id} (`))).length;
+          console.log(`  ${invocation}: ${subset.length - rejected}/${subset.length} passed`);
+        }
+      }
+    }
+    console.log(`Other issues: ${failures.length}`);
+    for (const [section, logs] of Object.entries(failedBySection)) {
+      if (logs.length) console.log(`${section} failed cases (${logs.length}):\n${logs.join('\n\n')}`);
+    }
     if (failures.length) console.log(`Other failures:\n${failures.map(value => `FAIL ${value}`).join('\n')}`);
-    return failures.length || failedCases.length ? 1 : 0;
+    return failures.length || failedBySection.REST.length || failedBySection.GraphQL.length ? 1 : 0;
   } finally {
     await new Promise(resolvePromise => server.close(resolvePromise));
     fs.rmSync(temp, { recursive: true, force: true });
@@ -366,6 +407,8 @@ function parseArgs(args) {
   let specDirectory = null;
   let includeErrors = false;
   let skipBodylessContentLanguage = false;
+  let graphqlOperations = null;
+  let graphqlSchema = null;
   let index = 0;
   while (index < args.length && args[index] !== '--') {
     if (args[index] === '--errors') { includeErrors = true; index += 1; }
@@ -376,20 +419,31 @@ function parseArgs(args) {
       specDirectory = args[index + 1];
       index += 2;
     }
+    else if (args[index] === '--graphql-operations' && args[index + 1]) {
+      graphqlOperations = args[index + 1]; index += 2;
+    }
+    else if (args[index] === '--graphql-schema' && args[index + 1]) {
+      graphqlSchema = args[index + 1]; index += 2;
+    }
     else throw new Error(`Unknown runner argument: ${args[index]}`);
   }
-  if (args[index] !== '--' || index === args.length - 1 || (!specs.length && specDirectory === null)) {
-    throw new Error('Usage: node runner.cjs [--errors] (--spec-directory <dir> | --spec <file> [--spec <file> ...]) -- <adapter command>');
+  if (args[index] !== '--' || index === args.length - 1 || (!specs.length && specDirectory === null && graphqlOperations === null)) {
+    throw new Error('Usage: node runner.cjs [--errors] [--spec-directory <dir> | --spec <file>] [--graphql-operations <dir> --graphql-schema <file>] -- <adapter command>');
   }
   if (specDirectory !== null && specs.length) throw new Error('Provide either --spec-directory or --spec, not both');
+  if ((graphqlOperations === null) !== (graphqlSchema === null)) {
+    throw new Error('Provide both --graphql-operations and --graphql-schema');
+  }
   return { specs: specDirectory === null ? specs : specsInDirectory(specDirectory),
-    includeErrors, skipBodylessContentLanguage, adapter: args.slice(index + 1) };
+    includeErrors, skipBodylessContentLanguage, adapter: args.slice(index + 1),
+    ...(graphqlOperations ? { graphqlOperations, graphqlSchema } : {}) };
 }
 
 if (require.main === module) {
   try {
-    const { specs, adapter, includeErrors, skipBodylessContentLanguage } = parseArgs(process.argv.slice(2));
-    run(specs, adapter, includeErrors, skipBodylessContentLanguage).then(code => { process.exitCode = code; })
+    const { specs, adapter, includeErrors, skipBodylessContentLanguage, graphqlOperations, graphqlSchema } = parseArgs(process.argv.slice(2));
+    run(specs, adapter, includeErrors, skipBodylessContentLanguage, graphqlOperations, graphqlSchema)
+      .then(code => { process.exitCode = code; })
       .catch(error => { console.error(error); process.exitCode = 1; });
   } catch (error) {
     console.error(error.message);

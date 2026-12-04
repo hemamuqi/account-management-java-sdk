@@ -1,7 +1,7 @@
-# OpenAPI SDK contract regression
+# SDK contract regression
 
-A language-neutral runner generates deterministic fixtures from each OpenAPI
-spec, starts a loopback mock server, and runs an SDK adapter that calls public
+A language-neutral runner generates deterministic fixtures from OpenAPI specs
+and, for Java SDKs, GraphQL schemas and operations. It starts a loopback mock server and runs an SDK adapter that calls public
 SDK methods against it. It then checks the requests the SDK sent and the
 results it decoded — no production credentials or live eBay calls needed.
 
@@ -105,8 +105,9 @@ in length and order. Extra query parameters and headers are allowed.
 **Not directly compared:** null expected bodies, success status, and mock
 response headers. `Content-Type`/`Accept` are not ordinary header checks;
 binary and multipart bodies do check the `Content-Type` prefix. Actions logs
-list all cases as collapsible `PASS`/`FAIL` entries, followed by the `Contract:`
-summary and, when needed, an expandable failed-case list. Expand a case in either
+separate REST and GraphQL cases with visible headings and collapsible `PASS`/`FAIL`
+entries. Each section has its own summary and failed-case list; the GraphQL
+summary also splits typed and raw results. Expand a case in either
 list to inspect its mock
 request/response and SDK request/response (recorded request headers are filtered,
 but fixture values are logged). Runner unit tests print only failures. Do not
@@ -206,6 +207,39 @@ repository instead of the local paths shown above.
 - `--spec-directory <dir>` / `spec-directory` — every JSON spec under a directory.
 - `--spec <file>` (repeatable) / `specs` (space-separated) — an explicit subset. Don't combine with the above.
 - `--errors` / `include-errors: true` — also exercise one declared 4xx response per operation.
+- `--graphql-operations <dir>` / `graphql-operations` — recursively scan SDK `.graphql` operations (workflow default: `src/main/graphql/operations`).
+- `--graphql-schema <file>` / `graphql-schema` — base schema SDL under `specs` (workflow default: `specs/eBay_Graph.graphqls`).
+
+The reusable Java workflow uses these defaults automatically. If the base schema
+does not exist, the action logs `SKIP GraphQL` and runs the REST cases only.
+When a schema exists, a missing or invalid operations directory fails the run.
+Override both paths together if the SDK uses a different layout:
+
+```yaml
+with:
+  spec-directory: specs/openapi
+  graphql-operations: src/main/graphql/operations
+  graphql-schema: specs/eBay_Graph.graphqls
+```
+
+Use `spec-directory: ''` to run only GraphQL cases. The CLI equivalent is:
+
+```bash
+node tools/contract-test/lib/runner.cjs \
+  --graphql-operations src/main/graphql/operations \
+  --graphql-schema specs/eBay_Graph.graphqls \
+  -- ./gradlew --init-script tools/contract-test/gradle/contract.init.gradle \
+  contractTestAdapter --no-daemon --quiet
+```
+
+GraphQL operations with one root field are validated against the schema. `graphql`
+and `@graphql-tools/mock` generate deterministic variables and response data once
+per operation. Each fixture runs twice, first through the generated typed
+`graphQL.<operation>Async` method (via its Java `Future` bridge), then through
+`graphQL.executeRawUnsafe`. The runner compares each SDK POST `/graphql` query,
+variables, bearer token, and decoded result with the same mock response. Logs
+name the invoked function and show mock and SDK requests and responses for both
+cases. GraphQL error responses are not exercised. No live credentials are needed.
 
 ### PHP
 

@@ -1,5 +1,5 @@
-name: OpenAPI SDK contract test
-description: Generate mock responses from OpenAPI and compare SDK requests and decoded responses
+name: SDK contract test
+description: Generate mock responses from API definitions and compare SDK requests and decoded responses
 inputs:
   specs:
     description: Space-separated paths to OpenAPI JSON specs in the caller workspace
@@ -7,6 +7,14 @@ inputs:
   spec-directory:
     description: Directory in the caller workspace to scan recursively for OpenAPI JSON files
     required: false
+  graphql-operations:
+    description: Directory in the caller workspace to scan recursively for SDK GraphQL operations
+    required: false
+    default: src/main/graphql/operations
+  graphql-schema:
+    description: Base GraphQL schema under specs in the caller workspace (missing file skips GraphQL)
+    required: false
+    default: specs/eBay_Graph.graphqls
   sdk-project:
     description: Gradle project path containing the Java SDK (defaults to the root project)
     required: false
@@ -28,11 +36,13 @@ runs:
     - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
       with:
         node-version: '22'
-    - name: Run OpenAPI contract suite
+    - name: Run SDK contract suite
       shell: bash
       env:
         CONTRACT_SPECS: ${{ inputs.specs }}
         CONTRACT_SPEC_DIRECTORY: ${{ inputs.spec-directory }}
+        CONTRACT_GRAPHQL_OPERATIONS: ${{ inputs.graphql-operations }}
+        CONTRACT_GRAPHQL_SCHEMA: ${{ inputs.graphql-schema }}
         CONTRACT_SDK_PROJECT: ${{ inputs.sdk-project }}
         CONTRACT_ADAPTER: ${{ inputs.adapter-command }}
         CONTRACT_INCLUDE_ERRORS: ${{ inputs.include-errors }}
@@ -71,8 +81,22 @@ runs:
             spec_args+=(--spec "$spec")
           done
         fi
+        if [[ -n "$CONTRACT_GRAPHQL_OPERATIONS" || -n "$CONTRACT_GRAPHQL_SCHEMA" ]]; then
+          if [[ -z "$CONTRACT_GRAPHQL_OPERATIONS" || -z "$CONTRACT_GRAPHQL_SCHEMA" ]]; then
+            echo 'Provide both graphql-operations and graphql-schema' >&2
+            exit 1
+          fi
+          if [[ -f "$CONTRACT_GRAPHQL_SCHEMA" ]]; then
+            spec_args+=(--graphql-operations "$CONTRACT_GRAPHQL_OPERATIONS" --graphql-schema "$CONTRACT_GRAPHQL_SCHEMA")
+          elif [[ -e "$CONTRACT_GRAPHQL_SCHEMA" ]]; then
+            echo "GraphQL schema is not a file: $CONTRACT_GRAPHQL_SCHEMA" >&2
+            exit 1
+          else
+            echo "SKIP GraphQL: schema not found at $CONTRACT_GRAPHQL_SCHEMA"
+          fi
+        fi
         if [[ ${#spec_args[@]} -eq 0 ]]; then
-          echo 'No OpenAPI JSON specs found; provide spec-directory or specs' >&2
+          echo 'No contract definitions found; provide specs, spec-directory, or GraphQL paths' >&2
           exit 1
         fi
         if [[ "$CONTRACT_INCLUDE_ERRORS" == 'true' ]]; then

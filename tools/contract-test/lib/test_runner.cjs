@@ -6,6 +6,7 @@ const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const { assertSubset, makeCases, parseArgs, parseMultipart, run, sample, verifyRequest } = require('./runner.cjs');
 const failureReporter = require('./failure_reporter.cjs');
+const { makeGraphqlCases } = require('./graphql.cjs');
 
 test('test reporter prints only failures', async () => {
   async function* events() {
@@ -216,8 +217,8 @@ test('runner serves by case ID but fails a mismatched request', () => {
     assert.match(result.stdout, /Mock response: \{\s+"status": 200,\s+"body": \{\s+"total": 0/);
     assert.match(result.stdout, /SDK request: \{[\s\S]*"path": "\/wrong"/);
     assert.match(result.stdout, /SDK response: \{/);
-    assert.match(result.stdout, /::endgroup::\nSummary[\s\S]*Failed cases \(1\):/);
-    const bottomFailure = result.stdout.split('Failed cases (1):\n')[1];
+    assert.match(result.stdout, /::endgroup::\n\n========== Summary[\s\S]*REST failed cases \(1\):/);
+    const bottomFailure = result.stdout.split('REST failed cases (1):\n')[1];
     assert.match(bottomFailure, /::group::FAIL example:GET:\/items \(listItems\)/);
     assert.match(bottomFailure, /Mock request: \{/);
     assert.match(bottomFailure, /Mock response: \{/);
@@ -268,7 +269,7 @@ test('runner checks Guzzle transport error status and body separately from decod
       assert.match(failedLog, /HTTP error response\.message: expected "string", got "wrong"/);
       assert.ok(failedLog.indexOf('::group::PASS') < failedLog.indexOf('::group::FAIL'));
       assert.ok(failedLog.indexOf('::group::FAIL') < failedLog.indexOf('Summary'));
-      assert.ok(failedLog.indexOf('Summary') < failedLog.indexOf('Failed cases (1):'));
+      assert.ok(failedLog.indexOf('Summary') < failedLog.indexOf('REST failed cases (1):'));
       assert.equal(await run([specFile], [process.execPath, '-e', adapter(true, false)], true), 1);
       assert.match(logs.join('\n'), /SDK error status: 401 != 400/);
     } finally {
@@ -279,13 +280,115 @@ test('runner checks Guzzle transport error status and body separately from decod
   }
 });
 
-test('runner CLI requires specs and an adapter command', () => {
+test('GraphQL fixtures exercise mock HTTP and decoded SDK results', async () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'contract-graphql-'));
+  try {
+    const schema = path.join(folder, 'schema.graphqls');
+    const operations = path.join(folder, 'operations');
+    fs.mkdirSync(operations);
+    fs.writeFileSync(schema, 'type Query { item(id: ID!): Item! } type Item { id: ID! name: String! }');
+    fs.writeFileSync(path.join(operations, 'item.graphql'),
+      'query GetItem($id: ID!) { item(id: $id) { id name } }');
+    const [fixture, rawFixture] = await makeGraphqlCases(operations, schema);
+    assert.equal(fixture.id, 'graphql:GetItem:typed');
+    assert.equal(rawFixture.id, 'graphql:GetItem:raw');
+    assert.equal(fixture.rootField, 'item');
+    assert.deepEqual(rawFixture.body, fixture.body);
+    assert.deepEqual(rawFixture.response, fixture.response);
+    assert.deepEqual(fixture.body.variables, { id: 'contract-value' });
+    assert.deepEqual(fixture.response, { data: { item: { id: 'contract-id', name: 'contract-value' } } });
+    fs.writeFileSync(path.join(operations, 'item.graphql'),
+      'query GetItem($id: ID!) { item(id: $id) { ...Fields } }\n' +
+      'query GetOther { item(id: "other") { id } }\nfragment Fields on Item { id name }');
+    const [first, , second] = await makeGraphqlCases(operations, schema);
+    assert.match(first.body.query, /fragment Fields/);
+    assert.doesNotMatch(first.body.query, /GetOther/);
+    assert.doesNotMatch(second.body.query, /GetItem|fragment Fields/);
+    fs.writeFileSync(path.join(operations, 'item.graphql'),
+      'query GetItem($id: ID!) { item(id: $id) { id name } }');
+    const adapter = `const fs=require('node:fs'),http=require('node:http');` +
+      `const manifest=JSON.parse(fs.readFileSync(process.env.CONTRACT_CASES));` +
+      `const change=process.argv[1];(async()=>{const results=[];for(const fixture of manifest.cases){` +
+      `if(!fixture.invocation){const response=await new Promise((resolve,reject)=>http.get({` +
+      `hostname:'127.0.0.1',port:manifest.port,path:fixture.path,headers:{Authorization:'Bearer contract-token',` +
+      `'X-Contract-Case-Id':fixture.id}},resolve).on('error',reject));` +
+      `let raw='';for await(const chunk of response)raw+=chunk;results.push({response:JSON.parse(raw)});continue;}` +
+      `const body=JSON.stringify({...fixture.body,operationName:fixture.operationId,` +
+      `query:change==='query'&&fixture.invocation==='raw'?'query Wrong { item(id:"x") { id } }':fixture.body.query});` +
+      `const headers={Authorization:'Bearer contract-token','Content-Type':'application/json'};` +
+      `if(fixture.invocation==='raw')headers['X-Contract-Case-Id']=fixture.id;` +
+      `const response=await new Promise((resolve,reject)=>{const request=http.request({hostname:'127.0.0.1',` +
+      `port:manifest.port,path:'/graphql',method:'POST',headers},resolve);request.on('error',reject);request.end(body)});` +
+      `let raw='';for await(const chunk of response)raw+=chunk;const data=JSON.parse(raw).data;` +
+      `const typed=fixture.invocation==='typed';` +
+      `results.push({response:change==='result'&&!typed||change==='typed-result'&&typed?{}:` +
+      `change==='typed-value'&&typed?{...data.item,id:'wrong-id'}:` +
+      `change==='typed-type'&&typed?{...data.item,id:42}:typed?data.item:data});}` +
+      `fs.writeFileSync(process.env.CONTRACT_RESULTS,JSON.stringify(results));})().catch(error=>{` +
+      `console.error(error);process.exitCode=1;});`;
+    const logs = [];
+    const originalLog = console.log;
+    console.log = line => logs.push(line);
+    try {
+      for (const [change, expected, code] of [
+        ['ok', /::group::PASS graphql:GetItem:typed[\s\S]*::group::PASS graphql:GetItem:raw/, 0],
+        ['query', /GraphQL query mismatch/, 1],
+        ['result', /decoded response: missing item/, 1],
+        ['typed-result', /decoded response: missing id/, 1],
+        ['typed-value', /decoded response\.id: expected "contract-id", got "wrong-id"/, 1],
+        ['typed-type', /decoded response\.id: expected "contract-id", got 42/, 1],
+      ]) {
+        logs.length = 0;
+        assert.equal(await run([], [process.execPath, '-e', adapter, change], false, false, operations, schema), code);
+        const output = logs.join('\n');
+        assert.match(output, expected);
+        assert.match(output, /========== GraphQL cases ==========/);
+        assert.match(output, /GraphQL: 2 cases \(\d passed, \d failed\)/);
+        assert.match(output, change.startsWith('typed-') ? /  typed: 0\/1 passed/ : /  typed: 1\/1 passed/);
+        if (change.startsWith('typed-')) assert.match(output, /  raw: 1\/1 passed/);
+        assert.match(output, /SDK function: getItemAsync \(typed, via Future bridge\)/);
+        assert.match(output, /SDK function: executeRawUnsafe \(raw\)/);
+        assert.match(output, /Mock request:.*Mock response:.*SDK request:.*SDK response:/s);
+      }
+      const specFile = path.join(folder, 'items.json');
+      fs.writeFileSync(specFile, JSON.stringify({ openapi: '3.1.0', paths: {
+        '/items': { get: { operationId: 'listItems', responses: {
+          '200': { content: { 'application/json': { schema: { type: 'object',
+            required: ['total'], properties: { total: { type: 'integer' } } } } } },
+        } } },
+      } }));
+      logs.length = 0;
+      assert.equal(await run([specFile], [process.execPath, '-e', adapter, 'ok'], false, false, operations, schema), 0);
+      const combined = logs.join('\n');
+      assert.ok(combined.indexOf('========== REST cases ==========') <
+        combined.indexOf('========== GraphQL cases =========='));
+      assert.match(combined, /REST: 1 cases \(1 passed, 0 failed\)/);
+      assert.match(combined, /GraphQL: 2 cases \(2 passed, 0 failed\)/);
+    } finally {
+      console.log = originalLog;
+    }
+    fs.writeFileSync(path.join(operations, 'item.graphql'), 'query GetItem { missing }');
+    await assert.rejects(makeGraphqlCases(operations, schema), /Cannot query field "missing"/);
+    fs.writeFileSync(path.join(operations, 'item.graphql'),
+      'query GetItem { first: item(id: "a") { id } second: item(id: "b") { name } }');
+    await assert.rejects(makeGraphqlCases(operations, schema), /Expected one root field/);
+  } finally {
+    fs.rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test('runner CLI requires definitions and an adapter command', () => {
   assert.deepEqual(parseArgs(['--errors', '--spec', 'a.json', '--', 'java']), {
     specs: ['a.json'], includeErrors: true, skipBodylessContentLanguage: false, adapter: ['java'],
   });
   assert.equal(parseArgs(['--skip-bodyless-content-language', '--spec', 'a.json', '--', 'java'])
     .skipBodylessContentLanguage, true);
   assert.throws(() => parseArgs(['--spec', 'a.json']), /Usage:/);
+  assert.deepEqual(parseArgs(['--graphql-operations', 'operations', '--graphql-schema', 'schema.graphqls', '--', 'java']), {
+    specs: [], includeErrors: false, skipBodylessContentLanguage: false, adapter: ['java'],
+    graphqlOperations: 'operations', graphqlSchema: 'schema.graphqls',
+  });
+  assert.throws(() => parseArgs(['--graphql-operations', 'operations', '--', 'java']), /both --graphql/);
 });
 
 test('runner CLI recursively expands and sorts a spec directory', () => {

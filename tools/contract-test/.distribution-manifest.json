@@ -1,18 +1,19 @@
 {
   "version": 1,
   "files": {
-    ".github/actions/contract-test/action.yml": "9a41daa4b37f32b8015d6c432ae3a87f6a621cccfcb342179ddf426d87d62ac5",
+    ".github/actions/contract-test/action.yml": "ab03b4e6043ebc3def9481e2f71edc8cc537a9c304904984a504eca33a67396e",
     ".github/workflows/contract-regression.yml": "f5121b298d421ef5d6e1a56af181c3cab9a138f18dba9ba4dbb87e9ebad1a05a",
-    ".github/workflows/java-contract.yml": "dc415b41020f18b7508758cd373caf06481ccb1b9e16e18ab804de1eddcc3989",
+    ".github/workflows/java-contract.yml": "1186ceda02989e72ec9f2930a007528f0c62b7d1d065c288177475334c771e90",
     "tools/contract-test/.gitignore": "4d56952b0fb13bf8f9b6c13a6d4c34a075bac3af447636a1df4335d7576e2f97",
-    "tools/contract-test/adapters/java/ContractAdapter.java": "8f228d3244068a927aa7d5eb57b4a90a03e9e5d6c184e21498be3fb492988927",
+    "tools/contract-test/adapters/java/ContractAdapter.java": "f5cd7cc82a8a588761841a033afe4553ab39b8755b768fe34f3c80d382289f8f",
     "tools/contract-test/adapters/java/SdkDiscovery.java": "1ed17aec8620282abb599e128cb690a7b7c457cebafe2bc64a697564c1651c2a",
     "tools/contract-test/gradle/contract.init.gradle": "23220f8168d67795f08fc9002a460c64c8450b51f5e33f38c51b138d2c7881d9",
     "tools/contract-test/lib/failure_reporter.cjs": "63f984edfe22a417abeee070d90ffc091c0a976bdfc36b20e09f3f835764f34e",
-    "tools/contract-test/lib/runner.cjs": "00896bfac66d7f432c43a08d0b86dd8d9d64ca919ff24ba8c6976fb63ef2152f",
-    "tools/contract-test/lib/test_runner.cjs": "0cf48a8d1d7bd301d21410c33e5f791b8be7d5b9eedece933866d837e1cf8fad",
-    "tools/contract-test/package-lock.json": "d41631b1d49a00d94b3d0bb098222a4e3e7b09c0009ea1590cb6e2cade5efbbb",
-    "tools/contract-test/package.json": "cd3294359d78f3481a10b0fe24952a2eb7bd4a676511632a48b223ff2728bc49",
-    "tools/contract-test/README.md": "bbc2a884bbafe4681d7c746ff606284ffb36a3be0f1aa3e436a528ea599151f9"
+    "tools/contract-test/lib/graphql.cjs": "0dbfa98c0e5a700d4f07ffa8da6dcaba0759740185ac5fced648d9f95c5a3f86",
+    "tools/contract-test/lib/runner.cjs": "57bf73446fdd845b654da97033c91a98a89300b3c28c7a7cc3ff31735e09c0f7",
+    "tools/contract-test/lib/test_runner.cjs": "dc4b99241dd4df2ab4d02d0d78d424f49971a82807138498d110bd4778bd85d5",
+    "tools/contract-test/package-lock.json": "9aa1e868644c4f2a8b6303ab21913932353f61d07b3fb375d9a8545811bdf7d3",
+    "tools/contract-test/package.json": "d62b390d39296b54fed5eca0077a863a3c609d8aa167a04502b17ea63d5e7467",
+    "tools/contract-test/README.md": "31db642f998660f74b50425aacda9e780227f9d6d4c9a9c7147acee5b6d0abf8"
   }
 }

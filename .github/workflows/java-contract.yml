@@ -7,6 +7,14 @@ on:
         description: Directory containing OpenAPI JSON specs
         type: string
         default: specs/openapi
+      graphql-operations:
+        description: Directory containing SDK GraphQL operations
+        type: string
+        default: src/main/graphql/operations
+      graphql-schema:
+        description: Base GraphQL schema under specs (missing file skips GraphQL)
+        type: string
+        default: specs/eBay_Graph.graphqls
       sdk-project:
         description: Gradle project path containing the Java SDK
         type: string
@@ -48,6 +56,8 @@ jobs:
           CONTRACT_JAVA_CONFIG_CLASS: ${{ inputs.config-class }}
         with:
           spec-directory: ${{ inputs.spec-directory }}
+          graphql-operations: ${{ inputs.graphql-operations }}
+          graphql-schema: ${{ inputs.graphql-schema }}
           sdk-project: ${{ inputs.sdk-project }}
           adapter-command: ./gradlew --init-script "$CONTRACT_GRADLE_INIT_SCRIPT" "${CONTRACT_SDK_PROJECT%:}:contractTestAdapter" --no-daemon --quiet
           include-errors: ${{ inputs.include-errors }}
